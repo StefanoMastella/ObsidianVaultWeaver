@@ -30,8 +30,12 @@ def extract_canvas_files(canvas_path):
                     # Skip if it looks like a URL
                     if link.startswith(('http:', 'https:')):
                         continue
+                    # Strip anchors or block references (e.g., #heading, #^blockid)
+                    link = link.split('#', 1)[0]
                     # Normalize file extension
-                    if not link.endswith(('.canvas', '.md')):
+                    base, ext = os.path.splitext(link)
+                    if ext == '':
+                        # If no extension, assume markdown note
                         link = link + '.md'
                     files.append(link)
         
@@ -40,12 +44,35 @@ def extract_canvas_files(canvas_path):
 def extract_md_files(md_path):
     with open(md_path, 'r', encoding='utf-8') as f:
         content = f.read()
+        # Wiki links: [[Note]] or [[Note|Alias]]
         wiki_links = re.findall(r'\[\[(.*?)(?:\|.*?)?\]\]', content)
-        md_links   = re.findall(r'!\[.*?\]\((.*?)\)', content)
-        files = [link + '.md' if not link.endswith('.md') else link
-                 for link in wiki_links if not link.startswith(('http:', 'https:'))]
-        files.extend([link for link in md_links
-                     if not link.startswith(('http:', 'https:')) and '|' not in link])
+        # Markdown links: [text](path) and images ![alt](path)
+        md_and_img_links = re.findall(r'!??\[.*?\]\((.*?)\)', content)
+
+        files = []
+        # Normalize wiki links to .md (if no extension provided)
+        for link in wiki_links:
+            if link.startswith(('http:', 'https:')):
+                continue
+            # Strip anchors or block references
+            link = link.split('#', 1)[0]
+            base, ext = os.path.splitext(link)
+            if ext == '':
+                # If no extension, assume markdown note
+                link = link + '.md'
+            files.append(link)
+
+        # Include both image and normal links from markdown
+        for link in md_and_img_links:
+            if link.startswith(('http:', 'https:')):
+                continue
+            if '|' in link:
+                # Ignore malformed paths containing '|'
+                continue
+            # Remove anchors and query parameters from URL/path
+            link = re.split(r'[\#\?]', link)[0]
+            files.append(link)
+
         return files
 
 def find_file_in_vault(vault_path, filename):
@@ -58,9 +85,15 @@ def find_file_in_vault(vault_path, filename):
     return None
 
 def resolve_dependencies(vault_path, initial_files):
+    """Resolve transitive dependencies starting from initial files.
+
+    Returns a tuple: (dependencies_set, missing_references)
+    where missing_references is a list of dicts {"ref": <path>, "reason": "not_found_in_vault"} discovered during resolution.
+    """
     to_process   = set(initial_files)
     processed    = set()
     dependencies = set(initial_files)
+    missing_refs = []
 
     while to_process:
         current = to_process.pop()
@@ -69,7 +102,7 @@ def resolve_dependencies(vault_path, initial_files):
 
         print(f"Checking: {current_path}")
         if not os.path.exists(current_path):
-            # Search the vault for the file
+            # Search the vault for the file by filename
             filename = os.path.basename(current)
             found_path = find_file_in_vault(vault_path, filename)
             if found_path:
@@ -79,6 +112,7 @@ def resolve_dependencies(vault_path, initial_files):
                 dependencies.add(current)
             else:
                 print(f"Warning: {current} not found in vault (path: {current_path}).")
+                missing_refs.append({"ref": current, "reason": "not_found_in_vault"})
                 continue
 
         if current.endswith('.canvas'):
@@ -86,6 +120,7 @@ def resolve_dependencies(vault_path, initial_files):
         elif current.endswith('.md'):
             refs = extract_md_files(current_path)
         else:
+            # Non-canvas/md referenced files are included for copy but don't have further refs
             continue
 
         for ref in refs:
@@ -94,10 +129,15 @@ def resolve_dependencies(vault_path, initial_files):
                 dependencies.add(ref)
                 to_process.add(ref)
 
-    return dependencies
+    return dependencies, missing_refs
 
 def copy_files(vault_path, output_path, files_to_copy):
+    """Copy files to output_path. Returns (copied, ignored_with_reason).
+
+    ignored_with_reason: list of dicts {"ref": <path>, "reason": "missing"|"permission_denied"}
+    """
     ignored = []
+    copied = []
 
     for rel_path in files_to_copy:
         src = os.path.join(vault_path, rel_path)
@@ -107,17 +147,20 @@ def copy_files(vault_path, output_path, files_to_copy):
             try:
                 os.makedirs(os.path.dirname(dst), exist_ok=True)
                 shutil.copy2(src, dst)
+                copied.append(rel_path)
             except PermissionError:
                 print(f"Warning: Permission denied when copying: {rel_path}")
-                ignored.append(rel_path)
+                ignored.append({"ref": rel_path, "reason": "permission_denied"})
         else:
             print(f"Warning: Missing file: {rel_path}")
-            ignored.append(rel_path)
+            ignored.append({"ref": rel_path, "reason": "missing"})
 
     if ignored:
         print("\n--- Ignored files ---")
         for i in ignored:
-            print(f"- {i}")
+            print(f"- {i['ref']} ({i['reason']})")
+
+    return copied, ignored
 
 def select_subvault(vault_path):
     print(f"\nMain vault: {vault_path}")

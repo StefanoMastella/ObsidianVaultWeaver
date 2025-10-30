@@ -136,13 +136,15 @@ class VaultWeaverGUI:
             file_path = Path(file)
             vault_path = str(file_path.parent)
             
-            # Find vault root (look for .obsidian)
+            # Find TOP-MOST vault root (look for .obsidian)
             current_path = file_path.parent
+            topmost = None
             while current_path.parent != current_path:
                 if (current_path / '.obsidian').exists():
-                    vault_path = str(current_path)
-                    break
+                    topmost = str(current_path)
                 current_path = current_path.parent
+            if topmost:
+                vault_path = topmost
             
             # File relative to vault
             relative_file = os.path.relpath(file, vault_path)
@@ -156,17 +158,64 @@ class VaultWeaverGUI:
             self.root.after(0, lambda: self.progress.config(value=25))
             
             # Resolve dependencies
-            deps = resolve_dependencies(vault_path, [relative_file])
+            deps_result = resolve_dependencies(vault_path, [relative_file])
+            # Backward compatibility: handle both tuple and set returns
+            if isinstance(deps_result, tuple):
+                deps, missing_refs = deps_result
+            else:
+                deps = deps_result
+                missing_refs = []
             
             self.root.after(0, lambda: self.status_label.config(text=f"Copying {len(deps)} files..."))
             self.root.after(0, lambda: self.progress.config(value=50))
-            
+
             # Copy files to specific folder
-            copy_files(vault_path, export_folder, deps)
+            copied, ignored = copy_files(vault_path, export_folder, deps)
+
+            # Generate export report
+            report_path = os.path.join(export_folder, "export_report.txt")
+            try:
+                with open(report_path, 'w', encoding='utf-8') as rep:
+                    rep.write("VaultWeaver - Export Report\n")
+                    rep.write("===========================\n\n")
+                    rep.write(f"Vault root: {vault_path}\n")
+                    rep.write(f"Selected file: {file}\n")
+                    rep.write(f"Destination: {export_folder}\n\n")
+                    rep.write(f"Discovered dependencies: {len(deps)}\n")
+                    for d in sorted(deps):
+                        rep.write(f"- {d}\n")
+                    rep.write("\n")
+                    if missing_refs:
+                        rep.write(f"Missing during resolution: {len(missing_refs)}\n")
+                        for m in missing_refs:
+                            rep.write(f"- {m['ref']} ({m['reason']})\n")
+                        rep.write("\n")
+                    rep.write(f"Copied files: {len(copied)}\n")
+                    for c in copied:
+                        rep.write(f"- {c}\n")
+                    rep.write("\n")
+                    if ignored:
+                        rep.write(f"Ignored files: {len(ignored)}\n")
+                        for i in ignored:
+                            rep.write(f"- {i['ref']} ({i['reason']})\n")
+                        rep.write("\n")
+                    rep.write("Notes:\n")
+                    rep.write("- Web URLs (http/https) are not processed.\n")
+                    rep.write("- Standard Markdown links and images are now included.\n")
+                    rep.write("- Files searched by name across the vault when paths are missing.\n")
+            except Exception as e:
+                # If report generation fails, continue without blocking the export
+                print(f"Failed to write export report: {e}")
             
             self.root.after(0, lambda: self.progress.config(value=100))
             self.root.after(0, lambda: self.status_label.config(text="Export completed!"))
-            self.root.after(0, lambda: messagebox.showinfo("Success", f"Export completed!\n{len(deps)} files copied to:\n{export_folder}"))
+            summary_msg = (
+                f"Export completed!\n"
+                f"Dependencies discovered: {len(deps)}\n"
+                f"Copied: {len(copied)} | Ignored: {len(ignored)} | Missing (resolution): {len(missing_refs)}\n\n"
+                f"Report saved to: {report_path}"
+            )
+            self.root.after(0, lambda: messagebox.showinfo("Success", summary_msg))
             
         except Exception as e:
             self.root.after(0, lambda: self.status_label.config(text="Export error"))
